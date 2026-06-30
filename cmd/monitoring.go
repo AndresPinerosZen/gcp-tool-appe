@@ -215,7 +215,14 @@ const mqlIngestionLookbackSec = 5 * 60
 // bills the points the underlying metric returned before that comparison was
 // applied.
 func countPointsFromPromQL(svc *monitoring_v1.Service, name string, query string, execPeriodSec int64, end *timestamppb.Timestamp) (timeSeries int, points int, err error) {
-	for _, subquery := range billablePromQLSubqueries(query) {
+	subqueries, splitErr := billablePromQLSubqueries(query)
+	if splitErr != nil {
+		// Query didn't parse as valid PromQL (e.g. a syntax extension we
+		// don't recognize) — fall back to evaluating it as a single subquery
+		// rather than failing the whole policy.
+		subqueries = []string{query}
+	}
+	for _, subquery := range subqueries {
 		ts, pts, qErr := evalPromQLInstant(svc, name, subquery, execPeriodSec, end)
 		if qErr != nil {
 			return timeSeries, points, qErr

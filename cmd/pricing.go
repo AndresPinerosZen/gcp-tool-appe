@@ -4,11 +4,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/prometheus/prometheus/promql/parser"
 )
 
 // pqlMetricSelector matches a PromQL metric name immediately followed by a
 // label selector: e.g. kube_job_status_failed{...} or
-// job_cronjob:kube_job_status_start_time:max{...}
+// job_cronjob:kube_job_status_start_time:max{...}. Used only as a fallback
+// when the query can't be parsed by Prometheus' own parser (see
+// countMetricReferencesInQuery).
 var pqlMetricSelector = regexp.MustCompile(`([a-zA-Z_:][a-zA-Z0-9_:]+)\{`)
 
 // Google Cloud Monitoring alert pricing (effective Sept 1, 2026).
@@ -45,19 +49,6 @@ func monthlyPointsCost(pointsPerExecution int, executionPeriodSec int64) float64
 	return float64(pointsPerExecution) * periodsPerMonth(executionPeriodSec) * pointsCostPerMillionUSD / 1_000_000
 }
 
-// promqlLogicalOps are PromQL's vector-matching keywords. Google splits a
-// PromQL condition into subqueries on each occurrence of these, plus the
-// threshold/comparison operators below.
-// https://cloud.google.com/products/observability/pricing#pricing-alerting
-var promqlLogicalOps = []string{"and", "or", "unless"}
-
-// promqlComparisonOps are PromQL's threshold operators, ordered so that
-// two-character operators are matched before their single-character prefixes
-// (">=" before ">", etc).
-var promqlComparisonOps = []string{">=", "<=", "==", "!=", ">", "<"}
-
-var scalarLiteralPattern = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
-
 // mqlEveryPattern matches MQL's "| every <duration>" clause, e.g. "| every 1m",
 // "| every 30s", "| every 1h". This clause sets the resampling period that
 // determines how often the condition is effectively (re-)evaluated.
@@ -89,132 +80,61 @@ func mqlEvaluationIntervalSeconds(query string) int64 {
 	}
 }
 
-// splitPromQLSubqueries splits a PromQL expression into the subqueries Google
-// bills separately: one per side of every top-level logical operator (and/or/
-// unless) and comparison operator (>, <, >=, <=, ==, !=). "Top-level" means
-// outside of any parentheses, brackets, label-selector braces, or string
-// literal, so operators nested inside a function call or label matcher (e.g.
-// `foo{label!="x"}`) are left untouched.
-func splitPromQLSubqueries(query string) []string {
-	var (
-		parenDepth, braceDepth, bracketDepth int
-		inString                             bool
-		segments                             []string
-		segStart                             int
-	)
-
-	runes := []rune(query)
-	n := len(runes)
-
-	atTopLevel := func() bool {
-		return parenDepth == 0 && braceDepth == 0 && bracketDepth == 0
+// promqlBillingSplitOps are the operators Google splits a PromQL condition
+// on for billing purposes: its logical operators (and/or/unless) plus its
+// threshold/comparison operators (>, <, >=, <=, ==, !=).
+// https://cloud.google.com/products/observability/pricing#pricing-alerting
+func isPromQLBillingSplitOp(op parser.ItemType) bool {
+	switch op {
+	case parser.LAND, parser.LOR, parser.LUNLESS,
+		parser.GTR, parser.LSS, parser.GTE, parser.LTE, parser.EQLC, parser.NEQ:
+		return true
+	default:
+		return false
 	}
-
-	for i := 0; i < n; {
-		c := runes[i]
-
-		if inString {
-			if c == '"' {
-				inString = false
-			}
-			i++
-			continue
-		}
-		switch c {
-		case '"':
-			inString = true
-			i++
-			continue
-		case '(':
-			parenDepth++
-		case ')':
-			parenDepth--
-		case '{':
-			braceDepth++
-		case '}':
-			braceDepth--
-		case '[':
-			bracketDepth++
-		case ']':
-			bracketDepth--
-		}
-
-		if atTopLevel() {
-			if op := matchSymbolicOpAt(runes, i); op != "" {
-				segments = append(segments, strings.TrimSpace(string(runes[segStart:i])))
-				i += len([]rune(op))
-				segStart = i
-				continue
-			}
-			if op := matchWordOpAt(runes, i); op != "" {
-				segments = append(segments, strings.TrimSpace(string(runes[segStart:i])))
-				i += len([]rune(op))
-				segStart = i
-				continue
-			}
-		}
-		i++
-	}
-	segments = append(segments, strings.TrimSpace(string(runes[segStart:])))
-
-	out := make([]string, 0, len(segments))
-	for _, s := range segments {
-		if s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func matchSymbolicOpAt(runes []rune, i int) string {
-	for _, op := range promqlComparisonOps {
-		opRunes := []rune(op)
-		if i+len(opRunes) > len(runes) {
-			continue
-		}
-		if string(runes[i:i+len(opRunes)]) == op {
-			return op
-		}
-	}
-	return ""
-}
-
-func matchWordOpAt(runes []rune, i int) string {
-	for _, op := range promqlLogicalOps {
-		opRunes := []rune(op)
-		end := i + len(opRunes)
-		if end > len(runes) {
-			continue
-		}
-		if !strings.EqualFold(string(runes[i:end]), op) {
-			continue
-		}
-		beforeOK := i == 0 || !isIdentRune(runes[i-1])
-		afterOK := end == len(runes) || !isIdentRune(runes[end])
-		if beforeOK && afterOK {
-			return op
-		}
-	}
-	return ""
-}
-
-func isIdentRune(r rune) bool {
-	return r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
 }
 
 // billablePromQLSubqueries returns the subqueries of a PromQL expression that
-// Google actually bills points for. Pure scalar literals (e.g. the "10800" in
-// "... > 10800") are dropped because a bare number returns no time series.
-func billablePromQLSubqueries(query string) []string {
-	segments := splitPromQLSubqueries(query)
-	out := make([]string, 0, len(segments))
-	for _, s := range segments {
-		if s == "" || scalarLiteralPattern.MatchString(s) {
+// Google actually bills points for: per Google's billing docs, a PromQL
+// condition is "chunked into subqueries by splitting on each logical
+// operator (AND, OR, UNLESS) and on each threshold operator (>, <, >=, <=,
+// ==, !=)", and points are then summed across every subquery.
+//
+// We parse the query with Prometheus' own parser and recursively split every
+// top-level BinaryExpr that uses one of those operators. Using the real AST
+// (rather than scanning the query text by hand) means parentheses, label
+// matchers, and string/regex literals containing these operators — e.g.
+// `foo{label!="x"}` — are handled correctly for free, since the parser has
+// already resolved them into the right tree shape.
+//
+// Pure scalar leaves (e.g. the "10800" in "... > 10800") are dropped, since a
+// bare number returns no time series and so isn't itself billable.
+func billablePromQLSubqueries(query string) ([]string, error) {
+	expr, err := parser.ParseExpr(query)
+	if err != nil {
+		return nil, err
+	}
+
+	var leaves []parser.Expr
+	var walk func(e parser.Expr)
+	walk = func(e parser.Expr) {
+		if be, ok := e.(*parser.BinaryExpr); ok && isPromQLBillingSplitOp(be.Op) {
+			walk(be.LHS)
+			walk(be.RHS)
+			return
+		}
+		leaves = append(leaves, e)
+	}
+	walk(expr)
+
+	out := make([]string, 0, len(leaves))
+	for _, e := range leaves {
+		if _, ok := e.(*parser.NumberLiteral); ok {
 			continue
 		}
-		out = append(out, s)
+		out = append(out, e.String())
 	}
-	return out
+	return out, nil
 }
 
 // countMetricReferencesInQuery counts billable metric references in a query.
@@ -229,8 +149,9 @@ func billablePromQLSubqueries(query string) []string {
 // PromQL metric name twice (different label filters, for a numerator and a
 // denominator) billed 2 metric references ($0.70), not 1.
 //   - MQL / threshold filter: each "metric.type" mention is one reference.
-//   - PromQL: each metric selector occurrence (identifier before "{") is one
-//     reference, including repeats of the same metric name.
+//   - PromQL: each metric selector occurrence (a VectorSelector node in the
+//     query's AST) is one reference, including repeats of the same metric
+//     name. Falls back to a regex-based count if the query can't be parsed.
 //
 // Falls back to 1 when neither pattern is detected (e.g. a bare fetch expression).
 func countMetricReferencesInQuery(query string) int {
@@ -241,9 +162,26 @@ func countMetricReferencesInQuery(query string) int {
 	if n := strings.Count(strings.ToLower(query), "metric.type"); n > 0 {
 		return n
 	}
-	// PromQL syntax: count every metric selector occurrence (metric_name{labels...}).
-	if n := len(pqlMetricSelector.FindAllString(query, -1)); n > 0 {
+	if n := countPromQLVectorSelectors(query); n > 0 {
 		return n
 	}
 	return 1
+}
+
+// countPromQLVectorSelectors counts every metric selector occurrence in a
+// PromQL query by walking its parsed AST. Falls back to a regex-based count
+// over the raw text if the query fails to parse.
+func countPromQLVectorSelectors(query string) int {
+	expr, err := parser.ParseExpr(query)
+	if err != nil {
+		return len(pqlMetricSelector.FindAllString(query, -1))
+	}
+	count := 0
+	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+		if _, ok := node.(*parser.VectorSelector); ok {
+			count++
+		}
+		return nil
+	})
+	return count
 }

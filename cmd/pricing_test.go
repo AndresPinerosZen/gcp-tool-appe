@@ -109,64 +109,28 @@ func TestMqlEvaluationIntervalSeconds(t *testing.T) {
 	}
 }
 
-func TestSplitPromQLSubqueries(t *testing.T) {
+func TestBillablePromQLSubqueries(t *testing.T) {
 	cases := []struct {
-		name  string
-		query string
-		want  []string
+		name      string
+		query     string
+		wantCount int
 	}{
-		{
-			name:  "simple threshold comparison",
-			query: `max_over_time(foo_metric{label="x"}[1m]) > 10800`,
-			want:  []string{`max_over_time(foo_metric{label="x"}[1m])`, "10800"},
-		},
-		{
-			name:  "label selector != is not split (inside braces)",
-			query: `foo{label!="x"} > 0`,
-			want:  []string{`foo{label!="x"}`, "0"},
-		},
-		{
-			name:  "nested != inside parens is not split at top level",
-			query: `sum(bar{label!=""} != 0) > 0`,
-			want:  []string{`sum(bar{label!=""} != 0)`, "0"},
-		},
-		{
-			name:  "logical and at top level",
-			query: `up{job="a"} == 1 and rate(errors[5m]) > 0`,
-			want:  []string{`up{job="a"}`, "1", `rate(errors[5m])`, "0"},
-		},
+		{"simple threshold comparison drops the scalar", `max_over_time(foo_metric{label="x"}[1m]) > 10800`, 1},
+		{"label selector != is not split (inside braces)", `foo{label!="x"} > 0`, 1},
+		{"nested != inside parens is not split at top level", `sum(bar{label!=""} != 0) > 0`, 1},
+		{"logical and splits into 2 vector subqueries", `up{job="a"} == 1 and rate(errors[5m]) > 0`, 2},
+		{"vector-to-vector comparison keeps both sides (neither is a scalar)", `metric_a{} > metric_b{}`, 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := splitPromQLSubqueries(c.query)
-			if len(got) != len(c.want) {
-				t.Fatalf("got %d segments %v, want %d segments %v", len(got), got, len(c.want), c.want)
+			got, err := billablePromQLSubqueries(c.query)
+			if err != nil {
+				t.Fatalf("billablePromQLSubqueries(%q) returned error: %v", c.query, err)
 			}
-			for i := range got {
-				if got[i] != c.want[i] {
-					t.Fatalf("segment %d = %q, want %q", i, got[i], c.want[i])
-				}
+			if len(got) != c.wantCount {
+				t.Fatalf("billablePromQLSubqueries(%q) = %v, want %d subqueries", c.query, got, c.wantCount)
 			}
 		})
-	}
-}
-
-func TestBillablePromQLSubqueriesDropsScalarLiterals(t *testing.T) {
-	query := `max_over_time(foo_metric{label="x"}[1m]) > 10800`
-	got := billablePromQLSubqueries(query)
-	want := []string{`max_over_time(foo_metric{label="x"}[1m])`}
-	if len(got) != 1 || got[0] != want[0] {
-		t.Fatalf("billablePromQLSubqueries(%q) = %v, want %v", query, got, want)
-	}
-}
-
-func TestBillablePromQLSubqueriesKeepsBothVectorSides(t *testing.T) {
-	// Neither side of a vector-to-vector comparison is a scalar, so both
-	// are billable subqueries.
-	query := `metric_a{} > metric_b{}`
-	got := billablePromQLSubqueries(query)
-	if len(got) != 2 {
-		t.Fatalf("billablePromQLSubqueries(%q) = %v, want 2 subqueries", query, got)
 	}
 }
 
@@ -205,7 +169,10 @@ func TestPubsubUnackedAlertExpectedCost(t *testing.T) {
 	}
 	refCost := monthlyMetricReferenceCost(refs)
 
-	subqueries := billablePromQLSubqueries(query)
+	subqueries, err := billablePromQLSubqueries(query)
+	if err != nil {
+		t.Fatalf("billablePromQLSubqueries(%q) returned error: %v", query, err)
+	}
 	if len(subqueries) != 1 {
 		t.Fatalf("billablePromQLSubqueries = %v, want exactly 1 subquery (the scalar threshold must be dropped)", subqueries)
 	}
